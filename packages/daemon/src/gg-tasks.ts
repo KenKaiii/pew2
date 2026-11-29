@@ -1,7 +1,7 @@
 /**
  * GG Coder's per-project task list, read straight from its file.
  *
- * GG Coder has no ACP call for tasks, so this mirrors `core/tasks-store.js`:
+ * Only for a GG Coder too old for `_gg/tasks`, so this mirrors `core/tasks-store.js`:
  * `<base>/<sha256(cwd) hex, first 16>/tasks.json`, a JSON array. Everything
  * that knows that private layout lives here, so a change to it empties the
  * phone's list rather than breaking anything else.
@@ -13,7 +13,7 @@ import type { wire } from "@pew2/protocol";
 import { writeFileAtomic } from "./atomic-file.js";
 
 type Status = wire.TaskRow["status"];
-type Task = { id: string; title: string; prompt: string; status: Status };
+export type Task = { id: string; title: string; prompt: string; status: Status };
 
 const STATUSES = new Set<string>(["pending", "in-progress", "done"]);
 
@@ -46,12 +46,17 @@ function readTask(value: unknown): Task | undefined {
   return { id: raw.id, title, prompt, status: status as Status };
 }
 
-/** The project's tasks in file order; a missing or unreadable file is an empty list. */
-export async function readTasks(base: string, cwd: string): Promise<Task[]> {
-  return (await readRaw(base, cwd)).flatMap((value) => {
+/** Stored task rows, from the file or a `_gg/tasks` answer; anything malformed is dropped. */
+export function readTaskRows(values: unknown): Task[] {
+  return (Array.isArray(values) ? values : []).flatMap((value) => {
     const task = readTask(value);
     return task ? [task] : [];
   });
+}
+
+/** The project's tasks in file order; a missing or unreadable file is an empty list. */
+export async function readTasks(base: string, cwd: string): Promise<Task[]> {
+  return readTaskRows(await readRaw(base, cwd));
 }
 
 /** What GG Coder's own runner sends, so the agent ticks the task off when it is done. */

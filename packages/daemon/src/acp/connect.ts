@@ -750,15 +750,17 @@ export async function connectProvider(options: ConnectOptions): Promise<AcpSessi
     promptCapabilities,
     prompt: (text: string, attachments: readonly StoredAttachment[] = [], promptOptions = {}) =>
       explainClosed(
-        promptOptions.goalTurn || promptOptions.planDecision
-          ? // A GG Goals turn or a plan decision: empty prompt, the turn kind rides in `_meta`.
+        promptOptions.goalTurn || promptOptions.planDecision || promptOptions.taskRun
+          ? // A GG Goals turn, plan decision or task run: empty prompt, the turn kind rides in `_meta`.
             connection.agent.request<unknown>("session/prompt", {
               sessionId: current.sessionId,
               prompt: [],
               _meta: {
                 gg: promptOptions.goalTurn
                   ? { goalTurn: promptOptions.goalTurn }
-                  : { planDecision: promptOptions.planDecision },
+                  : promptOptions.planDecision
+                    ? { planDecision: promptOptions.planDecision }
+                    : { taskRun: promptOptions.taskRun },
               },
             })
           : connection.agent.request("session/prompt", {

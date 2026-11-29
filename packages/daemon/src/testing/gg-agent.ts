@@ -6,7 +6,9 @@
  * It advertises `agentCapabilities._meta.gg` (unless `PEW2_TEST_GG_OLD=1`,
  * which plays an older ggcoder) and implements just enough of the contract to
  * exercise the daemon: a mid-run queue, ask_user, and a goals store kept in
- * memory with folders under `PEW2_TEST_GOALS_ROOT`.
+ * memory with folders under `PEW2_TEST_GOALS_ROOT`. `PEW2_TEST_GG_TASKS=1` also
+ * plays a ggcoder that runs tasks itself (`_gg/tasks`, `_meta.gg.taskRun`),
+ * from a fixed in-memory list.
  *
  * Prompt words that drive it:
  *  - `steer`: runs ~300ms, folding queued messages in at every beat (`drained`).
@@ -21,6 +23,12 @@ import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 
 const old = process.env.PEW2_TEST_GG_OLD === "1";
+const nativeTasks = !old && process.env.PEW2_TEST_GG_TASKS === "1";
+const tasks = [
+  { id: "aaaaaaaa-1", title: "Fix login", prompt: "fix it", status: "pending", createdAt: "x" },
+  { id: "bbbbbbbb-2", title: "Docs", prompt: "write docs", status: "done", createdAt: "x" },
+  { id: "cccccccc-3", title: "Run", prompt: "run it", status: "in-progress", createdAt: "x" },
+];
 const goalsRoot = process.env.PEW2_TEST_GOALS_ROOT ?? join(tmpdir(), "pew2-test-goals");
 
 interface Goal {
@@ -111,7 +119,15 @@ const app = agent({ name: "pew2-gg-test" })
         ? {}
         : {
             _meta: {
-              gg: { queue: 1, askUser: 1, goals: 1, planReview: 1, autopilot: 1, checklist: 1 },
+              gg: {
+                queue: 1,
+                askUser: 1,
+                goals: 1,
+                planReview: 1,
+                autopilot: 1,
+                checklist: 1,
+                ...(nativeTasks ? { tasks: 1 } : {}),
+              },
             },
           }),
     },
@@ -153,6 +169,7 @@ const app = agent({ name: "pew2-gg-test" })
         gg?: {
           goalTurn?: string;
           planDecision?: { action: string; generation: number; feedback?: string };
+          taskRun?: { id: string };
         };
       };
     };
@@ -174,6 +191,21 @@ const app = agent({ name: "pew2-gg-test" })
         });
       }
       await say(`decided: ${decision.action}`);
+      return { stopReason: "end_turn" };
+    }
+    const taskRun = nativeTasks ? _meta?.gg?.taskRun : undefined;
+    if (taskRun) {
+      // As ggcoder's runTaskById: fresh context, marked running, tagged reset, then the turn.
+      const task = tasks.find((t) => t.id === taskRun.id);
+      if (!task) throw invalid("That task no longer exists.");
+      if (task.status !== "pending") throw invalid("That task is already running.");
+      task.status = "in-progress";
+      await ctx.client.notify("_gg/session_reset", {
+        sessionId,
+        agentSessionId: `${sessionId}_task`,
+        task: { id: task.id, title: task.title },
+      });
+      await say(`taskRun: ${task.id} heard: ${task.prompt}`);
       return { stopReason: "end_turn" };
     }
     const goalTurn = _meta?.gg?.goalTurn;
@@ -292,6 +324,14 @@ const app = agent({ name: "pew2-gg-test" })
         },
       ],
     }),
+  )
+  .onRequest(
+    "_gg/tasks",
+    (p: unknown) => p,
+    async () => {
+      if (!nativeTasks) throw Object.assign(new Error("Method not found"), { code: -32601 });
+      return { tasks };
+    },
   )
   .onRequest(
     "_gg/queue",

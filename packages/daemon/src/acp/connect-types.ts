@@ -178,6 +178,8 @@ export interface GgCapabilities {
   planReview?: unknown;
   autopilot?: unknown;
   checklist?: unknown;
+  /** `_gg/tasks` and `_meta.gg.taskRun`: GG Coder runs project tasks itself. */
+  tasks?: unknown;
 }
 
 /** `_meta.gg.goal` on a session opened in a GG Goals folder. */
@@ -223,6 +225,8 @@ export interface PromptOptions {
     feedback?: string;
     generation: number;
   };
+  /** Run one project task in a fresh context: an empty prompt with `_meta.gg.taskRun`. */
+  taskRun?: { id: string };
 }
 
 export interface AcpSessionHandle {

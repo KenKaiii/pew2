@@ -1,7 +1,7 @@
 /**
  * GG Coder's ACP extensions: plan review, Autopilot, the project checklist,
- * goal state, and the goals themselves (`_gg/goals/*`, `_gg/goal/*`), plus the
- * project task list, which GG Coder keeps only on disk.
+ * goal state, the goals themselves (`_gg/goals/*`, `_gg/goal/*`), and the
+ * project task list (`_gg/tasks`, or GG Coder's file for an older one).
  */
 import { isAvailable, unavailableReason, type LoadedProvider } from "../providers/registry.js";
 import { connectProvider, type AcpSessionHandle, type ConfigOption } from "../acp/connect.js";
@@ -10,7 +10,7 @@ import { readSessionPrefs, writeSessionPrefs } from "../session-prefs.js";
 import { homedir } from "node:os";
 import { join, resolve as __resolve } from "node:path";
 import { resolveWorkspace } from "../workspace.js";
-import { readTasks, runPromptFor, toTaskRow } from "../gg-tasks.js";
+import { readTaskRows, readTasks, runPromptFor, toTaskRow, type Task } from "../gg-tasks.js";
 import { wire } from "@pew2/protocol";
 import { DaemonProjects } from "./projects.js";
 import {
@@ -95,12 +95,24 @@ export abstract class DaemonGg extends DaemonProjects {
     if (session.live) this.send(parsed.data);
   }
 
-  /** `_gg/session_reset`: an accepted plan moved the agent to a fresh on-disk session. */
+  /**
+   * `_gg/session_reset`: an accepted plan, or a task run (`task` set), moved the
+   * agent to a fresh on-disk session.
+   */
   protected applySessionReset(session: ActiveSession, params: unknown) {
-    const raw = params as { agentSessionId?: unknown; planTotal?: unknown } | null;
+    const raw = params as {
+      agentSessionId?: unknown;
+      planTotal?: unknown;
+      task?: { title?: unknown } | null;
+    } | null;
+    const previous = session.agentSessionId;
     // Resume must reopen the NEW conversation, which holds the implementation.
     if (typeof raw?.agentSessionId === "string" && raw.agentSessionId) {
       session.agentSessionId = raw.agentSessionId;
+    }
+    if (raw?.task && typeof raw.task === "object") {
+      this.applyTaskReset(session, previous, raw.task);
+      return;
     }
     this.record(session, {
       kind: "plan_accepted",
@@ -110,6 +122,34 @@ export abstract class DaemonGg extends DaemonProjects {
         ? { agentSessionId: raw.agentSessionId }
         : {}),
     });
+  }
+
+  /** GG Coder started a task on a fresh context: what `resetContext` does for an older one. */
+  private applyTaskReset(
+    session: ActiveSession,
+    previous: string | undefined,
+    task: { title?: unknown },
+  ) {
+    const agentSessionId = session.agentSessionId;
+    // It stands in for the user turn, which the task prompt never is.
+    this.record(session, {
+      kind: "context_reset",
+      reason: "task",
+      title: typeof task.title === "string" ? task.title : "",
+      ...(agentSessionId ? { agentSessionId } : {}),
+    });
+    // GG Coder dropped the old context's questions with it.
+    for (const requestId of [...(session.asks?.keys() ?? [])]) {
+      session.handle?.answerAsk(requestId, { action: "cancel" });
+      this.closeAsk(session, requestId);
+    }
+    // A plan pending in the old context can no longer be decided.
+    if (session.plan) this.applyPlanState(session, { planMode: false, pending: null });
+    if (previous && agentSessionId && previous !== agentSessionId) {
+      void readSessionPrefs(session.providerId, previous)
+        .then((prefs) => writeSessionPrefs(session.providerId, agentSessionId, prefs))
+        .catch(() => {});
+    }
   }
 
   /** `_gg/autopilot_state`: whether Ken is on / reviewing; live state, never logged. */
@@ -197,17 +237,35 @@ export abstract class DaemonGg extends DaemonProjects {
     return session;
   }
 
-  /** `tasks`: the session's project task list, read from GG Coder's file. */
+  /** Whether this session's GG Coder runs tasks itself (`_gg/tasks`, `_meta.gg.taskRun`). */
+  protected nativeTasks(session: ActiveSession): boolean {
+    return Boolean(session.handle?.ggCapabilities?.tasks);
+  }
+
+  /** The project's tasks: asked of GG Coder when it can answer, else read from its file. */
+  private async readProjectTasks(session: ActiveSession): Promise<Task[]> {
+    // A failed connect still has the file to fall back on.
+    await session.ready.catch(() => {});
+    const handle = session.handle;
+    if (!handle || !this.nativeTasks(session)) return readTasks(this.ggTasksBase, session.cwd);
+    const answer = await handle.extRequest<{ tasks?: unknown }>("_gg/tasks", {
+      sessionId: handle.sessionId,
+    });
+    return readTaskRows(answer?.tasks);
+  }
+
+  /** `tasks`: the session's project task list. */
   async tasks(sessionId: string): Promise<wire.TaskRow[]> {
     const session = this.taskSession(sessionId);
-    return (await readTasks(this.ggTasksBase, session.cwd)).map(toTaskRow);
+    return (await this.readProjectTasks(session)).map(toTaskRow);
   }
 
   /**
    * `task.start`: check a task can run in this conversation now.
    *
    * Nothing is written here: `prompt` resets the context and marks the task in
-   * progress as the turn starts. The list comes back as it will be once it has.
+   * progress as the turn starts (GG Coder does both itself when it can). The
+   * list comes back as it will be once it has.
    */
   async claimTask(
     sessionId: string,
@@ -216,7 +274,7 @@ export abstract class DaemonGg extends DaemonProjects {
     const session = this.taskSession(sessionId);
     const busy = "The agent is still working; run the task when it stops.";
     if (session.working) throw new Error(busy);
-    const tasks = await readTasks(this.ggTasksBase, session.cwd);
+    const tasks = await this.readProjectTasks(session);
     const task = tasks.find((t) => t.id === taskId);
     if (!task) throw new Error("That task no longer exists.");
     const prompt = runPromptFor(task);

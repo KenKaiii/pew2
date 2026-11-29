@@ -590,8 +590,10 @@ test("gg-goals: goal sessions split from ggcoder, goal cwd required, no autopilo
 });
 
 /** A GG Coder session in a project whose task file holds `tasks`. */
-async function ggTaskSession(tasks: object[]) {
+async function ggTaskSession(tasks: object[], { native = false } = {}) {
   const harness = await ggDaemon();
+  // A GG Coder that answers `_gg/tasks` and `_meta.gg.taskRun` itself.
+  if (native) setEnv("PEW2_TEST_GG_TASKS", "1");
   const id = await harness.daemon.startSession("ggcoder", harness.root);
   harness.daemon.markLive(id);
   const base = join(harness.root, "gg-tasks");
@@ -726,6 +728,63 @@ test("tasks: task.start is refused while working or for a task not to do, file u
   expect(await readFile(path, "utf8")).toBe(file);
   expect(daemon.agentSessionId(id)).toBe(before);
   expect(sent.some((m) => m.payload?.kind === "context_reset")).toBe(false);
+});
+
+test("tasks: a GG Coder that runs tasks lists them over _gg/tasks, not from the file", async () => {
+  const { sent, send, id } = await ggTaskSession(
+    [{ id: "file-only", title: "Stale", prompt: "old", status: "pending" }],
+    { native: true },
+  );
+  await send({ t: "tasks", requestId: "t1", sessionId: id });
+  const listed = sent.find((m) => m.t === "tasks" && m.requestId === "t1");
+  expect(listed.items.map((t: any) => [t.id, t.status, t.runPrompt !== null])).toEqual([
+    ["aaaaaaaa-1", "pending", true],
+    ["bbbbbbbb-2", "done", false],
+    ["cccccccc-3", "in-progress", false],
+  ]);
+  // Refusals read the same list.
+  await send({ t: "task.start", requestId: "t2", sessionId: id, taskId: "bbbbbbbb-2" });
+  expect(sent.find((m) => m.t === "tasks" && m.requestId === "t2")).toMatchObject({
+    error: "That task is already done.",
+  });
+  await send({ t: "task.start", requestId: "t3", sessionId: id, taskId: "file-only" });
+  expect(sent.find((m) => m.t === "tasks" && m.requestId === "t3")).toMatchObject({
+    error: "That task no longer exists.",
+  });
+});
+
+test("tasks: a GG Coder that runs tasks gets taskRun and logs its own reset once", async () => {
+  const { daemon, sent, send, id, path } = await ggTaskSession(
+    [{ id: "aaaaaaaa-1", title: "Fix login", prompt: "fix it", status: "pending" }],
+    { native: true },
+  );
+  const file = await readFile(path, "utf8");
+  const before = daemon.agentSessionId(id);
+  const session = (daemon as any).sessions.get(id);
+  session.asks = new Map([["ask_old", []]]);
+
+  await send({ t: "task.start", requestId: "t1", sessionId: id, taskId: "aaaaaaaa-1" });
+  const started = sent.find((m) => m.t === "tasks" && m.requestId === "t1");
+  expect(started.error).toBeUndefined();
+  expect(started.items[0]).toMatchObject({ status: "in-progress", runPrompt: null });
+  await until(() => sent.find((m) => m.t === "session.idle" && m.sessionId === id), "task idle");
+
+  // GG Coder kept its ACP session and moved the conversation to a new one on disk.
+  expect(daemon.agentSessionId(id)).toBe(`${before}_task`);
+  const events = sent.filter((m) => m.t === "session.event" && m.sessionId === id);
+  const resets = events.filter((m) => m.payload?.kind === "context_reset");
+  expect(resets.map((m) => m.payload)).toEqual([
+    { kind: "context_reset", reason: "task", title: "Fix login", agentSessionId: `${before}_task` },
+  ]);
+  expect(events.some((m) => m.payload?.kind === "plan_accepted")).toBe(false);
+  const heard = events.findIndex((m) => m.payload?.update?.content?.text?.startsWith("taskRun: "));
+  expect(heard).toBeGreaterThan(events.indexOf(resets[0]!));
+  expect(events[heard].payload.update.content.text).toBe("taskRun: aaaaaaaa-1 heard: fix it");
+  expect(userMessages(sent)).toEqual([]);
+  // The old context's question closed with it.
+  expect(session.asks.has("ask_old")).toBe(false);
+  // GG Coder owns the task list: the daemon never wrote the file.
+  expect(await readFile(path, "utf8")).toBe(file);
 });
 
 test("tasks: any other agent's session is refused with an error, not a list", async () => {

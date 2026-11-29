@@ -17,7 +17,7 @@ import {
 } from "./types.js";
 
 /** A task run is one more kind of turn with no user words of its own. */
-type TurnOptions = PromptOptions & { taskRun?: TaskRun };
+type TurnOptions = Omit<PromptOptions, "taskRun"> & { taskRun?: TaskRun };
 
 export abstract class DaemonPromptQueue extends DaemonGg {
   /**
@@ -97,7 +97,10 @@ export abstract class DaemonPromptQueue extends DaemonGg {
             });
           }
           await session.ready;
-          if (next.taskRun) {
+          // GG Coder that runs tasks itself resets, marks and logs (its
+          // `_gg/session_reset`) on its own; an older one is driven from here.
+          const nativeTask = Boolean(next.taskRun && this.nativeTasks(session));
+          if (next.taskRun && !nativeTask) {
             const { id, title } = next.taskRun;
             const agentSessionId = await this.resetContext(session);
             // Logged before the task file is touched: the context is already
@@ -110,6 +113,8 @@ export abstract class DaemonPromptQueue extends DaemonGg {
             await session.handle!.prompt("", [], { goalTurn: next.goalTurn });
           } else if (next.planDecision) {
             await session.handle!.prompt("", [], { planDecision: next.planDecision });
+          } else if (next.taskRun && nativeTask) {
+            await session.handle!.prompt("", [], { taskRun: { id: next.taskRun.id } });
           } else if (next.taskRun) {
             await session.handle!.prompt(next.taskRun.prompt);
           } else {
